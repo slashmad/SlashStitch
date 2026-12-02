@@ -278,17 +278,17 @@ fn sanitized_crop(crop: [f64; 4]) -> (f64, f64, f64, f64) {
 /// may reach past the ±180° edge (`left < 0` or `right > 1`, by up to half a turn), where the
 /// longitude simply continues around the sphere. 360° Photo Sphere exports use this to give
 /// blending and filtering real context across the seam.
-fn render_crop(projection: PanoramaProjection, crop: [f64; 4]) -> (f64, f64, f64, f64) {
+fn render_crop(projection: PanoramaProjection, crop: [f64; 4]) -> [f64; 4] {
+    let (l, t, r, b) = sanitized_crop(crop);
     if projection == PanoramaProjection::Equirectangular
         && crop.iter().all(|v| v.is_finite())
         && (crop[0] < 0.0 || crop[2] > 1.0)
     {
-        let (_, t, _, b) = sanitized_crop(crop);
         let l = crop[0].clamp(-0.5, 0.99);
         let r = crop[2].clamp(l + 0.0001, 1.5);
-        return (l, t, r, b);
+        return [l, t, r, b];
     }
-    sanitized_crop(crop)
+    [l, t, r, b]
 }
 
 fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -319,15 +319,22 @@ pub fn multiband_levels_for(
 
 impl RenderPlan {
     pub fn new(input: &RenderInput<'_>) -> Self {
-        Self::new_on_grid(input, None)
+        Self::new_with_validated_crop(input, render_crop(input.projection, input.view.crop))
+    }
+
+    /// Use the supplied bounds exactly. Photo Sphere export has already validated and snapped
+    /// this crop to the same pixel grid used for coverage and GPano metadata.
+    pub(crate) fn new_with_validated_crop(input: &RenderInput<'_>, [l, t, r, b]: [f64; 4]) -> Self {
+        Self::new_on_grid(input, None, [l, t, r - l, b - t])
     }
 
     /// `grid = Some((full_w, full_h, scale))` renders the full canvas on a grid `scale` times
     /// coarser whose pixel `c` samples full-resolution pixel `c * scale` (the pyramid grid).
-    fn new_on_grid(input: &RenderInput<'_>, grid: Option<(u32, u32, f64)>) -> Self {
-        let (cl, ct, cr, cb) = render_crop(input.projection, input.view.crop);
-        let cw = cr - cl;
-        let ch = cb - ct;
+    fn new_on_grid(
+        input: &RenderInput<'_>,
+        grid: Option<(u32, u32, f64)>,
+        [cl, ct, cw, ch]: [f64; 4],
+    ) -> Self {
         let (full_w, full_h, grid_scale) =
             grid.unwrap_or((input.out_w.max(1), input.out_h.max(1), 1.0));
         let aspect = input
@@ -480,6 +487,12 @@ impl RenderPlan {
         let mut plan = Self::new_on_grid(
             &coarse_input,
             Some((input.out_w, input.out_h, f64::from(scale))),
+            [
+                self.canvas.cl,
+                self.canvas.ct,
+                self.canvas.cw,
+                self.canvas.ch,
+            ],
         );
         // Same angular blend width as the full pyramid for the levels this grid carries.
         plan.levels = (self.levels - render_level).clamp(1, plan.levels.max(1));

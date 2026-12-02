@@ -106,6 +106,31 @@ try {
    const image=await send('Page.captureScreenshot',{format:'png'});
    writeFileSync(process.env.SLASHSTITCH_SMOKE_SPHERE_SCREENSHOT,Buffer.from(image.data,'base64'));
  }
+ const clickButton=text=>evaluate(`Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()===${JSON.stringify(text)}).click()`);
+ const setExportPath=path=>evaluate(`(() => {const input=document.querySelector('input[placeholder="Choose output path..."]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(path)});input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+ const levelCheckbox='.sphere-export input[type=checkbox]';
+ const sphereReady=()=>evaluate('Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="Export Photo Sphere" && !b.disabled)');
+ const pitched=()=>evaluate('document.querySelector(".sphere-export .inline-error")?.textContent.includes("pitched")');
+ await clickButton('Reset Crop');
+ await clickButton('Crop');
+ await until(()=>evaluate('!document.querySelector(".crop-box.editable")'),'crop handles disabled for Move Pano');
+ await clickButton('Move Pano');
+ await pick('sphere_full');
+ const levelledPath=join(temporary,'levelled.jpg');
+ await setExportPath(levelledPath);
+ await send('Input.dispatchMouseEvent',{type:'mousePressed',x:center.x,y:center.y,button:'left',clickCount:1});
+ await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:center.x,y:center.y+44,button:'left',buttons:1});
+ await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:center.x,y:center.y+44,button:'left',clickCount:1});
+ await until(pitched,'pitched sphere needs explicit opt-in');
+ await evaluate(`document.querySelector(${JSON.stringify(levelCheckbox)}).click()`);
+ await until(sphereReady,'levelled sphere export enabled');
+ await clickButton('Export Photo Sphere');
+ await until(()=>existsSync(levelledPath),'levelled Photo Sphere written');
+ await until(()=>evaluate('Array.from(document.querySelectorAll("dd")).some(e=>e.textContent.includes("rendered level"))'),'levelled export summary shown');
+ await until(()=>evaluate(`document.querySelector(${JSON.stringify(levelCheckbox)})?.checked === false`),'accepted export consumes the level opt-in');
+ await setExportPath(join(temporary,'second-sphere.jpg'));
+ await until(pitched,'next Photo Sphere needs its own opt-in');
+ assert.equal(await sphereReady(),false);
  await pick('standard');
  await until(()=>evaluate('!document.querySelector(".sphere-export") && Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="Export Panorama")'),'standard export restored');
  await evaluate(`window.Host.call("export-panorama",{output_path:${JSON.stringify(join(temporary,'cancelled.tif'))},width:1024,height:8192,multiband:false})`);
@@ -131,7 +156,7 @@ try {
  await evaluate('window.Host.call("close-window")');
  const result=await until(()=>application.exitCode !== null ? {code:application.exitCode} : null,'Application graceful exit',10000);
  assert.equal(result.code,0);
- console.log('PASS: real file drop, import undo/redo, persistent export errors, rejected starts, busy mutation guard, crop keyboard, Photo Sphere preflight, cancellation and clean exit.');
+ console.log('PASS: real file drop, import undo/redo, persistent export errors, rejected starts, busy mutation guard, crop keyboard, Photo Sphere preflight and single-use leveling, cancellation and clean exit.');
 } catch(error) {
  console.error(readFileSync(join(temporary,'process.log'),'utf8'));
  throw error;

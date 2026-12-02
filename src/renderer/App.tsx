@@ -356,6 +356,7 @@ export function App() {
   // with the project, so it cannot silently apply to a later export.
   const [sphereLevelView, setSphereLevelView] = useState(false);
   const [spherePreflight, setSpherePreflight] = useState<SpherePreflight | null>(null);
+  const [exportStarting, setExportStarting] = useState(false);
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
   const stitchNow: StitchSettings = { multiband, blendWidth, interpolation, optimizeSeams, exposure: exposureCompensation, vignetting: correctVignetting, transients: rejectTransients };
   const currentStitchPreset = STITCH_PRESETS.find(p => (Object.keys(p.s) as Array<keyof StitchSettings>).every(k => p.s[k] === stitchNow[k]))?.id ?? "custom";
@@ -991,23 +992,33 @@ export function App() {
   };
 
   const startExport = async () => {
-    if(stateRef.current!=="idle" || !Number.isInteger(exportWidth) || !Number.isInteger(exportHeight) || exportWidth<1 || exportHeight<1 || exportWidth>200000 || exportHeight>200000){setError("Export dimensions must be whole numbers between 1 and 200000.");return;}
+    if (exportStarting || stateRef.current !== "idle") return;
+    if(!Number.isInteger(exportWidth) || !Number.isInteger(exportHeight) || exportWidth<1 || exportHeight<1 || exportWidth>200000 || exportHeight>200000){setError("Export dimensions must be whole numbers between 1 and 200000.");return;}
     setExportSummary(null);
     const sphere = exportKind === "standard" ? null : { mode: exportKind === "sphere_full" ? "full" : "partial", level_view: sphereLevelView };
-    await run("export-panorama", {
-      output_path: exportPath,
-      width: exportWidth,
-      height: sphere && spherePreflight?.geometry ? spherePreflight.geometry.height : exportHeight,
-      sphere,
-      jpeg_quality: jpegQuality,
-      crop: [crop.left, crop.top, crop.right, crop.bottom],
-      multiband,
-      force_bigtiff: forceBigTiff,
-      bit_depth: outputBitDepth,
-      color_profile: colorProfile,
-      custom_icc_name: customIccName,
-      custom_icc_base64: customIccBase64,
-    });
+    setExportStarting(true);
+    try {
+      const reply = await run("export-panorama", {
+        output_path: exportPath,
+        width: exportWidth,
+        height: sphere && spherePreflight?.geometry ? spherePreflight.geometry.height : exportHeight,
+        sphere,
+        jpeg_quality: jpegQuality,
+        crop: [crop.left, crop.top, crop.right, crop.bottom],
+        multiband,
+        force_bigtiff: forceBigTiff,
+        bit_depth: outputBitDepth,
+        color_profile: colorProfile,
+        custom_icc_name: customIccName,
+        custom_icc_base64: customIccBase64,
+      });
+      if (sphere?.level_view && reply.ok && JSON.parse(reply.text).started === true) {
+        setSphereLevelView(false);
+        setSpherePreflight(null);
+      }
+    } finally {
+      setExportStarting(false);
+    }
   };
 
   const handleWheelZoom = (e: WheelEvent<HTMLDivElement>) => {
@@ -1930,7 +1941,7 @@ export function App() {
                       The view is pitched {viewPitch.toFixed(1)}° with Move Pano. In a photo sphere this tilts the horizon.
                     </p>
                     <label className="check-row" title="Renders this export without the view pitch. The project, its preview and its crop keep the pitch; check the size and coverage below before exporting.">
-                      <input type="checkbox" checked={sphereLevelView} onChange={(e) => setSphereLevelView(e.target.checked)} />
+                      <input type="checkbox" checked={sphereLevelView} disabled={exportStarting || state !== "idle"} onChange={(e) => setSphereLevelView(e.target.checked)} />
                       Render level for this export (the project keeps its pitch)
                     </label>
                     {sphereLevelView && (
@@ -2113,7 +2124,7 @@ export function App() {
               <input type="checkbox" checked={forceBigTiff} onChange={(e) => setForceBigTiff(e.target.checked)} />
               Force BigTIFF (64-bit offsets, auto above 3.5 GB)
             </label>
-            <button disabled={state !== "idle" || poses.length === 0 || !exportPath || jpegBlocksHighBit || (isSphereExport && (!spherePreflight || !!spherePreflight.error))} onClick={() => void startExport()}>
+            <button disabled={exportStarting || state !== "idle" || poses.length === 0 || !exportPath || jpegBlocksHighBit || (isSphereExport && (!spherePreflight || !!spherePreflight.error))} onClick={() => void startExport()}>
               {isSphereExport ? "Export Photo Sphere" : "Export Panorama"}
             </button>
             {exportSummary && (

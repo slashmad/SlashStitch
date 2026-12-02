@@ -335,7 +335,11 @@ where
             "PNG/JPEG need a full output buffer; choose TIFF for exports above 512 MiB".into(),
         ));
     }
-    let mut plan = RenderPlan::new(&input);
+    let mut plan = if sphere.is_some() {
+        RenderPlan::new_with_validated_crop(&input, render_crop)
+    } else {
+        RenderPlan::new(&input)
+    };
     if !on_progress(0, options.height) {
         return Err(ExportError::Cancelled);
     }
@@ -1248,6 +1252,65 @@ mod tests {
         let decoded = image::open(&tmp).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (400, 120));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn partial_photo_sphere_renders_the_advertised_angle_at_the_right_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let edge_path = dir.path().join("edge.jpg");
+        let reference_path = dir.path().join("reference.jpg");
+        let source = SourceImage {
+            id: 0,
+            path: "edge-source.png".into(),
+            width: 200,
+            height: 150,
+            yaw_deg: 178.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            hfov_deg: 14.0,
+            lens_projection: LensProjection::Rectilinear,
+            distortion: [0.0; 3],
+            distortion_poly5: None,
+            distortion_scale: 1.0,
+        };
+        let raster = RgbImage::from_fn(source.width, source.height, |x, y| {
+            Rgb([x as u8, y as u8, ((x * 13 + y * 7) % 256) as u8])
+        });
+        let images = [source];
+        let rasters = [raster];
+        let edge = ExportOptions {
+            view_yaw_deg: 0.0,
+            multiband: false,
+            ..sphere_options(
+                &edge_path,
+                SphereMode::Partial,
+                160,
+                [0.992, 0.49, 0.997, 0.51],
+            )
+        };
+        let summary = export_panorama(&edge, &images, &rasters, |_, _| true).unwrap();
+        let sphere = summary.sphere.unwrap();
+        assert_eq!((summary.width, summary.height), (160, 320));
+        assert_eq!(sphere.gpano.full_pano_width_pixels, 32_000);
+        assert!((sphere.geometry.hfov_deg() - 1.8).abs() < 1e-9);
+        assert!(sphere.coverage.complete);
+
+        // Centre the same angular window using yaw so the ordinary renderer can sample it.
+        let reference = ExportOptions {
+            output_path: reference_path.to_string_lossy().into(),
+            height: 320,
+            view_yaw_deg: (0.9945 - 0.5) * 360.0,
+            crop: [0.4975, 0.49, 0.5025, 0.51],
+            sphere: None,
+            ..edge
+        };
+        export_panorama(&reference, &images, &rasters, |_, _| true).unwrap();
+        let rendered = image::open(edge_path).unwrap().to_rgb8();
+        let expected = image::open(reference_path).unwrap().to_rgb8();
+        assert!(
+            rendered == expected,
+            "edge crop sampled a different angular window"
+        );
     }
 
     #[test]
