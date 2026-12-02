@@ -18,6 +18,7 @@ pub mod project;
 pub mod raster;
 pub mod rawdev;
 pub mod render;
+pub mod spherical;
 
 pub use blend::{
     render_band, render_band_10bit_with_view, render_band_16bit_with_view,

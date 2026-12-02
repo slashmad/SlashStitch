@@ -24,7 +24,7 @@ and React interface provides a live workbench with GPU preview and full-resoluti
 
 ![SlashStitch aligning ten aurora photographs, with source frames, blend seams and optimizer results](docs/images/optimizer.png)
 
-> **Status: early development, 1.0.0.** Linux has been exercised with real image sets and
+> **Status: early development, 1.1.0.** Linux has been exercised with real image sets and
 > local desktop tests. The build workflow also runs native worker tests and produces Windows
 > and macOS packages. Building and automated tests do not qualify every GPU, driver or desktop
 > environment. Windows and macOS installers are unsigned; macOS builds are not notarized.
@@ -50,6 +50,9 @@ and React interface provides a live workbench with GPU preview and full-resoluti
   their centres, so no detail is lost) or a chosen fraction, as TIFF/BigTIFF, PNG and JPEG,
   with cancellation, atomic output and protection against overwriting source photographs.
   Large TIFFs render in strips.
+- **Export 360° Photo Spheres:** full or partial (cropped) equirectangular JPEGs with Google
+  Photo Sphere (GPano) metadata for interactive 360° viewers, with seamless ±180° blending
+  and a coverage check.
 - **Save the work:** `.ssp` projects, relative source paths, Undo/Redo, crash-recovery
   snapshots and a restartable worker. Sources remain separate from the project document.
 - **Use lens profiles:** Lensfun discovery and optional app-private database updates,
@@ -83,8 +86,8 @@ Unsigned packages may require approval from Windows SmartScreen or macOS Gatekee
 For the Linux AppImage:
 
 ```sh
-chmod +x SlashStitch-1.0.0-linux-x64.AppImage
-./SlashStitch-1.0.0-linux-x64.AppImage
+chmod +x SlashStitch-*-linux-x64.AppImage
+./SlashStitch-*-linux-x64.AppImage
 ```
 
 If FUSE mounting is unavailable, use `--appimage-extract-and-run`. Display libraries and GPU

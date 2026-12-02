@@ -385,7 +385,7 @@ app.whenReady().then(() => {
         }
         case "render-exact": case "cancel-exact": case "render-seams": return worker.request(action, payload, 15_000);
         case "job-cancel": case "demo-stop": databaseAbort?.abort(new Error("Database update cancelled"));return worker.request("job-cancel");
-        case "echo": case "engine-info": case "lensfun-search": case "job-status": case "native-export-size": return worker.request(action, payload, 15_000);
+        case "echo": case "engine-info": case "lensfun-search": case "job-status": case "native-export-size": case "sphere-preflight": return worker.request(action, payload, 15_000);
         case "inspect-images": case "clear-images": case "update-image-pose": case "restore-poses": case "restore-project": case "snapshot-project": case "reoptimize": case "set-view": case "render-preview": case "auto-crop": case "reapply-lensfun": case "auto-align": case "preview-start": case "demo-start": case "set-color-settings": case "set-render-settings":
           return await mutate(action, payload);
         default: return fail("Unknown action");

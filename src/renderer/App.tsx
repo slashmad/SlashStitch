@@ -120,7 +120,32 @@ interface ExportSummary {
   color_profile?: string;
   color_profile_name?: string;
   icc_embedded?: boolean;
+  sphere?: SphereSummary;
 }
+
+/** Export type: a plain panorama or a Google Photo Sphere (equirectangular JPEG + GPano XMP). */
+type ExportKind = "standard" | "sphere_full" | "sphere_partial";
+interface SphereGeometry { full_width: number; full_height: number; left: number; top: number; width: number; height: number }
+interface GpanoValues {
+  full_pano_width_pixels: number; full_pano_height_pixels: number;
+  cropped_area_image_width_pixels: number; cropped_area_image_height_pixels: number;
+  cropped_area_left_pixels: number; cropped_area_top_pixels: number;
+  initial_view_pitch_degrees: number; initial_horizontal_fov_degrees: number;
+}
+interface SphereCoverage {
+  pixel_fraction: number; frame_solid_angle_fraction: number; sphere_solid_angle_fraction: number;
+  empty_top_deg: number; empty_bottom_deg: number; complete: boolean; estimated: boolean;
+}
+interface SphereSummary { geometry: SphereGeometry; gpano: GpanoValues; coverage: SphereCoverage; levelled_view: boolean }
+interface SpherePreflight {
+  error: string | null;
+  geometry?: SphereGeometry | null;
+  gpano?: GpanoValues | null;
+  coverage?: SphereCoverage | null;
+  project_view_pitch_deg?: number;
+  levelled_view?: boolean;
+}
+const percent = (v: number) => `${(v * 100).toFixed(v > 0.995 && v < 1 ? 1 : 0)} %`;
 
 interface LensSearchHit {
   kind: "camera" | "lens";
@@ -325,6 +350,12 @@ export function App() {
   const [multiband, setMultiband] = useState(true);
   const [forceBigTiff, setForceBigTiff] = useState(false);
   const [lockExportAspect,setLockExportAspect]=useState(true);
+  const [exportKind, setExportKind] = useState<ExportKind>("standard");
+  const [jpegQuality, setJpegQuality] = useState(95);
+  // Explicit per-export opt-in: render a Photo Sphere without the Move Pano pitch. Never saved
+  // with the project, so it cannot silently apply to a later export.
+  const [sphereLevelView, setSphereLevelView] = useState(false);
+  const [spherePreflight, setSpherePreflight] = useState<SpherePreflight | null>(null);
   const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
   const stitchNow: StitchSettings = { multiband, blendWidth, interpolation, optimizeSeams, exposure: exposureCompensation, vignetting: correctVignetting, transients: rejectTransients };
   const currentStitchPreset = STITCH_PRESETS.find(p => (Object.keys(p.s) as Array<keyof StitchSettings>).every(k => p.s[k] === stitchNow[k]))?.id ?? "custom";
@@ -726,7 +757,7 @@ export function App() {
     }
   };
 
-  const uiSettings=useCallback(()=>({crop,exportPath,exportWidth,exportHeight,exportScale,multiband,forceBigTiff,optimizeHfov,levelHorizon,optimizeDistortion,prioritizeSky,lockExportAspect}),[crop,exportPath,exportWidth,exportHeight,exportScale,multiband,forceBigTiff,optimizeHfov,levelHorizon,optimizeDistortion,prioritizeSky,lockExportAspect]);
+  const uiSettings=useCallback(()=>({crop,exportPath,exportWidth,exportHeight,exportScale,multiband,forceBigTiff,optimizeHfov,levelHorizon,optimizeDistortion,prioritizeSky,lockExportAspect,exportKind,jpegQuality}),[crop,exportPath,exportWidth,exportHeight,exportScale,multiband,forceBigTiff,optimizeHfov,levelHorizon,optimizeDistortion,prioritizeSky,lockExportAspect,exportKind,jpegQuality]);
   const suppressUiDirty=useRef(false);
   const uiSettingsRef=useRef(uiSettings);uiSettingsRef.current=uiSettings;
   useEffect(()=>{
@@ -734,7 +765,7 @@ export function App() {
     if (!poses.length) return;
     const timer=setTimeout(()=>{void window.Host.call("mark-ui-dirty",uiSettingsRef.current());},200);
     return ()=>clearTimeout(timer);
-  },[crop,exportPath,exportWidth,exportHeight,exportScale,multiband,forceBigTiff,optimizeHfov,levelHorizon,optimizeDistortion,prioritizeSky,lockExportAspect]);
+  },[crop,exportPath,exportWidth,exportHeight,exportScale,multiband,forceBigTiff,optimizeHfov,levelHorizon,optimizeDistortion,prioritizeSky,lockExportAspect,exportKind,jpegQuality]);
   const saveProject=useCallback(async(saveAs=false)=>{if(stateRef.current!=="idle" && engineAvailable)return;await run("save-project",{ui:uiSettingsRef.current(),saveAs});},[engineAvailable,run]);
   const acceptProject=useCallback(async(data:Record<string,any>)=>{
     if (data.canceled || !data.project) return;
@@ -753,6 +784,9 @@ export function App() {
     if(ui.exportScale==="custom"||[100,75,50,25].includes(ui.exportScale))setExportScale(ui.exportScale);
     else setExportScale(ui.exportWidth===undefined||(ui.exportWidth===4096&&ui.exportHeight===2048)?100:"custom");
     if(typeof ui.exportPath==="string")setExportPath(ui.exportPath);
+    setExportKind(ui.exportKind==="sphere_full"||ui.exportKind==="sphere_partial"?ui.exportKind:"standard");
+    setJpegQuality(Number.isInteger(ui.jpegQuality)&&ui.jpegQuality>=1&&ui.jpegQuality<=100?ui.jpegQuality:95);
+    setSphereLevelView(false);
     if(typeof ui.multiband==="boolean")setMultiband(ui.multiband);
     if(typeof ui.forceBigTiff==="boolean")setForceBigTiff(ui.forceBigTiff);
     if(typeof ui.optimizeHfov==="boolean")setOptimizeHfov(ui.optimizeHfov);
@@ -959,10 +993,13 @@ export function App() {
   const startExport = async () => {
     if(stateRef.current!=="idle" || !Number.isInteger(exportWidth) || !Number.isInteger(exportHeight) || exportWidth<1 || exportHeight<1 || exportWidth>200000 || exportHeight>200000){setError("Export dimensions must be whole numbers between 1 and 200000.");return;}
     setExportSummary(null);
+    const sphere = exportKind === "standard" ? null : { mode: exportKind === "sphere_full" ? "full" : "partial", level_view: sphereLevelView };
     await run("export-panorama", {
       output_path: exportPath,
       width: exportWidth,
-      height: exportHeight,
+      height: sphere && spherePreflight?.geometry ? spherePreflight.geometry.height : exportHeight,
+      sphere,
+      jpeg_quality: jpegQuality,
       crop: [crop.left, crop.top, crop.right, crop.bottom],
       multiband,
       force_bigtiff: forceBigTiff,
@@ -1291,6 +1328,23 @@ export function App() {
     },250);
     return()=>{live=false;window.clearTimeout(timer);};
   },[crop,projection,panoHfov,viewYaw,viewPitch,viewVShift,poses,engineAvailable]);
+  const isSphereExport = exportKind !== "standard";
+  const sphereProjectionOk = projection === "equirectangular";
+  // Photo Sphere check (read-only): canonical size, GPano values, estimated coverage, blockers.
+  useEffect(()=>{
+    if(!isSphereExport||!poses.length||!engineAvailable){setSpherePreflight(null);return;}
+    let live=true;
+    const timer=window.setTimeout(()=>{
+      void window.Host.call("sphere-preflight",{
+        sphere:{mode:exportKind==="sphere_full"?"full":"partial",level_view:sphereLevelView},
+        width:exportWidth,crop:[crop.left,crop.top,crop.right,crop.bottom],output_path:exportPath,jpeg_quality:jpegQuality,
+      }).then(reply=>{
+        if(!live)return;
+        setSpherePreflight(reply.ok?JSON.parse(reply.text) as SpherePreflight:{error:reply.text});
+      });
+    },250);
+    return()=>{live=false;window.clearTimeout(timer);};
+  },[isSphereExport,exportKind,sphereLevelView,exportWidth,crop,exportPath,jpegQuality,projection,viewYaw,viewPitch,poses,engineAvailable,colorProfile,outputBitDepth]);
   useEffect(()=>{
     if(exportScale==="custom"||!nativeSize)return;
     setExportWidth(Math.max(1,Math.min(200000,Math.round(nativeSize.width*exportScale/100))));
@@ -1853,6 +1907,79 @@ export function App() {
                 <span>JPEG only supports 8 bits per channel. Switch Output Bit Depth to 8 bits/ch, or export to TIFF/BigTIFF or PNG for {outputBitDepth}-bit precision.</span>
               </div>
             )}
+            <label className="field-label" htmlFor="export-type">Export type</label>
+            <select
+              id="export-type"
+              value={exportKind}
+              onChange={(e) => { setExportKind(e.target.value as ExportKind); setSphereLevelView(false); }}
+              title="A Photo Sphere is an equirectangular JPEG with Google Photo Sphere (GPano) metadata, opened as an interactive 360° view by compatible viewers."
+            >
+              <option value="standard">Standard panorama</option>
+              <option value="sphere_full" disabled={!sphereProjectionOk}>360° Photo Sphere (JPEG + GPano)</option>
+              <option value="sphere_partial" disabled={!sphereProjectionOk}>Partial Photo Sphere (JPEG + GPano)</option>
+            </select>
+            {!sphereProjectionOk && <div className="muted small">Photo Sphere export needs the Equirectangular projection.</div>}
+            {isSphereExport && (
+              <div className="stack-field sphere-export">
+                {spherePreflight?.error && (
+                  <div className="inline-error" role="status">{spherePreflight.error}</div>
+                )}
+                {Math.abs(viewPitch) > 1e-6 && sphereProjectionOk && (
+                  <>
+                    <p className="muted">
+                      The view is pitched {viewPitch.toFixed(1)}° with Move Pano. In a photo sphere this tilts the horizon.
+                    </p>
+                    <label className="check-row" title="Renders this export without the view pitch. The project, its preview and its crop keep the pitch; check the size and coverage below before exporting.">
+                      <input type="checkbox" checked={sphereLevelView} onChange={(e) => setSphereLevelView(e.target.checked)} />
+                      Render level for this export (the project keeps its pitch)
+                    </label>
+                    {sphereLevelView && (
+                      <p className="muted">
+                        The preview and the crop above still show the pitched view. The values below are for the level render.
+                      </p>
+                    )}
+                  </>
+                )}
+                {spherePreflight?.geometry && spherePreflight.gpano && (
+                  <dl className="kv">
+                    <dt>Image</dt><dd>{spherePreflight.geometry.width} × {spherePreflight.geometry.height} px</dd>
+                    <dt>Full sphere</dt><dd>{spherePreflight.geometry.full_width} × {spherePreflight.geometry.full_height} px (360° × 180°)</dd>
+                    <dt>Field of view</dt><dd>{(360 * spherePreflight.geometry.width / spherePreflight.geometry.full_width).toFixed(1)}° × {(180 * spherePreflight.geometry.height / spherePreflight.geometry.full_height).toFixed(1)}°</dd>
+                    <dt>Initial view</dt><dd>centre of the image, pitch {spherePreflight.gpano.initial_view_pitch_degrees}°, HFOV {spherePreflight.gpano.initial_horizontal_fov_degrees.toFixed(0)}°</dd>
+                    {spherePreflight.coverage && (
+                      <>
+                        <dt>Coverage (est.)</dt>
+                        <dd>
+                          {percent(spherePreflight.coverage.frame_solid_angle_fraction)} of the image · {percent(spherePreflight.coverage.sphere_solid_angle_fraction)} of the sphere
+                          {spherePreflight.coverage.empty_top_deg > 0.5 ? ` · top ${spherePreflight.coverage.empty_top_deg.toFixed(0)}° empty` : ""}
+                          {spherePreflight.coverage.empty_bottom_deg > 0.5 ? ` · bottom ${spherePreflight.coverage.empty_bottom_deg.toFixed(0)}° empty` : ""}
+                        </dd>
+                      </>
+                    )}
+                  </dl>
+                )}
+                {spherePreflight?.coverage && !spherePreflight.coverage.complete && (
+                  <p className="muted">
+                    Areas without image content are exported black. {exportKind === "sphere_full" ? "Partial Photo Sphere with a crop avoids black borders when the sphere is not fully covered." : "Crop to the content to avoid black borders."}
+                  </p>
+                )}
+                {colorProfile !== "srgb" && (
+                  <div className="export-row">
+                    <span className="muted">Many 360° viewers ignore embedded ICC profiles; sRGB is recommended for Photo Spheres.</span>
+                    <button className="mini" disabled={state !== "idle"} onClick={() => void updateColorSettings({ color_profile: "srgb" })}>Use sRGB</button>
+                  </div>
+                )}
+                <p className="muted small">
+                  Embeds Google Photo Sphere (GPano) XMP metadata. No compass heading is written: the centre of the image is the initial view.
+                </p>
+              </div>
+            )}
+            {(isJpegExport || isSphereExport) && (
+              <label className="inline-select" title="JPEG compression quality. 95 keeps fine detail such as stars.">
+                JPEG quality {jpegQuality}
+                <input type="range" min={50} max={100} step={1} value={jpegQuality} onChange={(e) => setJpegQuality(Number(e.target.value))} />
+              </label>
+            )}
             <label className="field-label" htmlFor="export-scale">Size</label>
             <select
               id="export-scale"
@@ -1875,9 +2002,9 @@ export function App() {
             )}
             <div className="pose-grid">
               <label>Width (px)<input type="number" min={64} step={64} value={exportWidth} onChange={(e) => {setExportScale("custom");setExportWidth(Number(e.target.value));}} /></label>
-              <label>Height (px)<input type="number" min={64} step={64} value={exportHeight} onChange={(e) => {const value=Number(e.target.value);setExportScale("custom");setExportHeight(value);if(lockExportAspect)setExportWidth(Math.max(1,Math.min(200000,Math.round(value*cropAspect))));}} /></label>
+              <label>Height (px)<input type="number" min={64} step={64} disabled={isSphereExport} title={isSphereExport ? "A Photo Sphere's height follows from its width and crop (square pixels)." : undefined} value={isSphereExport && spherePreflight?.geometry ? spherePreflight.geometry.height : exportHeight} onChange={(e) => {const value=Number(e.target.value);setExportScale("custom");setExportHeight(value);if(lockExportAspect)setExportWidth(Math.max(1,Math.min(200000,Math.round(value*cropAspect))));}} /></label>
             </div>
-            <label className="check-row"><input type="checkbox" checked={lockExportAspect} onChange={e=>setLockExportAspect(e.target.checked)}/>Keep crop aspect ratio</label>
+            {!isSphereExport && <label className="check-row"><input type="checkbox" checked={lockExportAspect} onChange={e=>setLockExportAspect(e.target.checked)}/>Keep crop aspect ratio</label>}
             <div className="export-row">
               <button className="mini" onClick={() => {setExportScale("custom");setExportHeight(Math.max(64, Math.round(exportWidth / Math.max(0.1, cropAspect))));}}>
                 Match Crop Aspect
@@ -1986,8 +2113,8 @@ export function App() {
               <input type="checkbox" checked={forceBigTiff} onChange={(e) => setForceBigTiff(e.target.checked)} />
               Force BigTIFF (64-bit offsets, auto above 3.5 GB)
             </label>
-            <button disabled={state !== "idle" || poses.length === 0 || !exportPath || jpegBlocksHighBit} onClick={() => void startExport()}>
-              Export Panorama
+            <button disabled={state !== "idle" || poses.length === 0 || !exportPath || jpegBlocksHighBit || (isSphereExport && (!spherePreflight || !!spherePreflight.error))} onClick={() => void startExport()}>
+              {isSphereExport ? "Export Photo Sphere" : "Export Panorama"}
             </button>
             {exportSummary && (
               <dl className="kv">
@@ -1996,6 +2123,20 @@ export function App() {
                 <dt>Precision</dt><dd>{exportSummary.bit_depth ?? outputBitDepth}-bit/ch ({exportSummary.container_bit_depth ?? (outputBitDepth > 8 ? 16 : 8)}-bit container)</dd>
                 <dt>Profile</dt><dd>{exportSummary.color_profile_name ?? activeProfileLabel}{exportSummary.icc_embedded ? " · ICC embedded" : ""}</dd>
                 <dt>Format</dt><dd>{exportSummary.bigtiff ? "BigTIFF" : "Standard"} · {(exportSummary.bytes_written / (1024 * 1024)).toFixed(2)} MB</dd>
+                {exportSummary.sphere && (
+                  <>
+                    <dt>Photo Sphere</dt>
+                    <dd>
+                      GPano XMP · full sphere {exportSummary.sphere.geometry.full_width} × {exportSummary.sphere.geometry.full_height} px
+                      {exportSummary.sphere.levelled_view ? " · rendered level" : ""}
+                    </dd>
+                    <dt>Coverage</dt>
+                    <dd>
+                      {percent(exportSummary.sphere.coverage.frame_solid_angle_fraction)} of the image · {percent(exportSummary.sphere.coverage.sphere_solid_angle_fraction)} of the sphere
+                      {exportSummary.sphere.coverage.complete ? " · complete" : ""}
+                    </dd>
+                  </>
+                )}
               </dl>
             )}
           </fieldset>

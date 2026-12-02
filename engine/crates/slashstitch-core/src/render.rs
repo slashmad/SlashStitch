@@ -73,11 +73,19 @@ pub struct SeamMap {
     pub w: usize,
     pub h: usize,
     pub labels: Vec<u16>,
+    /// Equirectangular 360° renders only: look `u` up periodically after adding this offset.
+    /// The map may then be laid out with another view yaw, so its own ±180° edge (where its
+    /// seam optimisation cannot see across) lies away from the render's seams.
+    pub periodic_u_offset: Option<f64>,
 }
 
 impl SeamMap {
     #[inline]
     pub fn label_at(&self, u: f64, v: f64) -> u16 {
+        let u = match self.periodic_u_offset {
+            Some(offset) => (u + offset).rem_euclid(1.0),
+            None => u,
+        };
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return u16::MAX;
         }
@@ -266,6 +274,23 @@ fn sanitized_crop(crop: [f64; 4]) -> (f64, f64, f64, f64) {
     (l, t, r, b)
 }
 
+/// Render crop for a projection. An equirectangular canvas is periodic horizontally: its crop
+/// may reach past the ±180° edge (`left < 0` or `right > 1`, by up to half a turn), where the
+/// longitude simply continues around the sphere. 360° Photo Sphere exports use this to give
+/// blending and filtering real context across the seam.
+fn render_crop(projection: PanoramaProjection, crop: [f64; 4]) -> (f64, f64, f64, f64) {
+    if projection == PanoramaProjection::Equirectangular
+        && crop.iter().all(|v| v.is_finite())
+        && (crop[0] < 0.0 || crop[2] > 1.0)
+    {
+        let (_, t, _, b) = sanitized_crop(crop);
+        let l = crop[0].clamp(-0.5, 0.99);
+        let r = crop[2].clamp(l + 0.0001, 1.5);
+        return (l, t, r, b);
+    }
+    sanitized_crop(crop)
+}
+
 fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
     let d = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
     let cx = a[1] * b[2] - a[2] * b[1];
@@ -300,7 +325,7 @@ impl RenderPlan {
     /// `grid = Some((full_w, full_h, scale))` renders the full canvas on a grid `scale` times
     /// coarser whose pixel `c` samples full-resolution pixel `c * scale` (the pyramid grid).
     fn new_on_grid(input: &RenderInput<'_>, grid: Option<(u32, u32, f64)>) -> Self {
-        let (cl, ct, cr, cb) = sanitized_crop(input.view.crop);
+        let (cl, ct, cr, cb) = render_crop(input.projection, input.view.crop);
         let cw = cr - cl;
         let ch = cb - ct;
         let (full_w, full_h, grid_scale) =
@@ -1699,6 +1724,7 @@ pub fn compute_seam_map_within(
         w: gw,
         h: gh,
         labels: label,
+        periodic_u_offset: None,
     })
 }
 

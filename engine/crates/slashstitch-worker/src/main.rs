@@ -7,6 +7,7 @@ mod sources;
 
 use slashstitch_core::exporter::{
     export_panorama_with_sources, preflight_export, validate_export_compatibility,
+    DEFAULT_JPEG_QUALITY,
 };
 use slashstitch_core::features::{find_all_control_points_cancel, refine_star_control_points};
 use slashstitch_core::files::{publish, temporary_output};
@@ -17,6 +18,10 @@ use slashstitch_core::photometric::{estimate_photometric, PhotometricParams};
 use slashstitch_core::raster::Rgb16Raster;
 use slashstitch_core::raster::{
     convert_rgb16_profile, decode_source_raw_16, thumbnail_rgb16, Rgb16Image,
+};
+use slashstitch_core::spherical::{
+    canonicalize_sphere_options, estimate_coverage, gpano_values, periodic_seam_layout,
+    sphere_geometry, SphereExport,
 };
 use slashstitch_core::{
     compute_seam_map, BandViewParams, Interpolation, RenderInput, RenderPlan, SeamMap,
@@ -735,7 +740,19 @@ fn dimensions(payload: &Value, key: &str, default: u32, max: u32) -> Result<u32,
             .ok_or_else(|| format!("Invalid {key}; maximum is {max}")),
     }
 }
+/// Export options as requested, canonicalized for a Photo Sphere and checked against the
+/// cheap output limits before any source is decoded.
 fn export_options(shared: &SharedState, p: &Value) -> Result<ExportOptions, String> {
+    let mut options = requested_export_options(shared, p)?;
+    if options.sphere.is_some() {
+        canonicalize_sphere_options(&mut options)?;
+    }
+    // Reject impossible outputs before any source is decoded or cached.
+    preflight_export(&options, shared.project.lock().unwrap().doc.images.len())
+        .map_err(|e| e.to_string())?;
+    Ok(options)
+}
+fn requested_export_options(shared: &SharedState, p: &Value) -> Result<ExportOptions, String> {
     let (doc, canvas_aspect) = {
         let proj = shared.project.lock().unwrap();
         let fallback = proj.preview_width as f64 / proj.preview_height.max(1) as f64;
@@ -803,10 +820,85 @@ fn export_options(shared: &SharedState, p: &Value) -> Result<ExportOptions, Stri
         reject_transients: doc.reject_transients,
         interpolation: doc.interpolation,
         blend_width_deg: doc.blend_width_deg,
+        jpeg_quality: match p.get("jpeg_quality") {
+            None | Some(Value::Null) => DEFAULT_JPEG_QUALITY,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|q| (1..=100).contains(q))
+                .ok_or("Invalid jpeg_quality; use 1 to 100")?,
+        },
+        sphere: match p.get("sphere") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value::<SphereExport>(v.clone())
+                    .map_err(|e| format!("Invalid sphere export: {e}"))?,
+            ),
+        },
     };
-    // Reject impossible outputs before any source is decoded or cached.
-    preflight_export(&options, doc.images.len()).map_err(|e| e.to_string())?;
     Ok(options)
+}
+/// Read-only Photo Sphere check for the export panel: canonical geometry, the GPano values
+/// that would be written, an estimated coverage and the first blocking problem, if any.
+fn sphere_preflight(shared: &SharedState, p: &Value) -> Result<Value, String> {
+    let (image_count, project_pitch, images) = {
+        let proj = shared.project.lock().map_err(|_| "Project lock poisoned")?;
+        (
+            proj.doc.images.len(),
+            proj.doc.view_pitch_deg,
+            proj.doc.images.clone(),
+        )
+    };
+    if image_count == 0 {
+        return Ok(json!({"error": "Load and align images first."}));
+    }
+    let path = p
+        .get("output_path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let path_is_jpeg = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    // Check everything else with a JPEG stand-in path; a wrong path is reported last.
+    let mut payload = p.clone();
+    payload["output_path"] = json!("photo-sphere-preflight.jpg");
+    let requested = requested_export_options(shared, &payload)?;
+    let sphere = requested.sphere.ok_or("Missing sphere export settings")?;
+    let mut canonical = requested.clone();
+    let mut error = canonicalize_sphere_options(&mut canonical)
+        .err()
+        .or_else(|| {
+            preflight_export(&canonical, image_count)
+                .err()
+                .map(|e| e.to_string())
+        });
+    if error.is_none() && canonical.bit_depth > 8 {
+        error = Some("JPEG supports 8 bits per channel: set Output Bit Depth to 8.".into());
+    }
+    if error.is_none() && !path_is_jpeg {
+        error = Some("Photo Sphere export writes JPEG: choose a .jpg file name.".into());
+    }
+    let geometry = sphere_geometry(sphere.mode, requested.width, requested.crop).ok();
+    let render_pitch = if sphere.level_view {
+        0.0
+    } else {
+        project_pitch
+    };
+    let coverage = geometry
+        .as_ref()
+        .map(|g| estimate_coverage(&images, g, requested.view_yaw_deg, render_pitch, 720));
+    Ok(json!({
+        "error": error,
+        "geometry": geometry,
+        "gpano": geometry.as_ref().map(|g| gpano_values(g, image_count)),
+        "coverage": coverage,
+        "project_view_pitch_deg": project_pitch,
+        "levelled_view": sphere.level_view && project_pitch.abs() > 1e-9,
+        "color_profile": requested.color_profile,
+        "jpeg_quality": requested.jpeg_quality,
+    }))
 }
 fn options(p: &Value) -> OptimizeOptions {
     OptimizeOptions {
@@ -1622,14 +1714,41 @@ fn execute(
             let seams = if opts.multiband {
                 progress(out, 25, "Optimising seams");
                 // Seams come from the project's own mips: identical to the preview's layout.
-                seam_map_for(
+                // The seam map lives in canvas coordinates. A levelled Photo Sphere renders
+                // without the view pitch, so its seams are laid out on that canvas. A 360°
+                // Photo Sphere has no edge: its map is laid out with its own ±180° edge through
+                // a source centre (no seam there) and looked up periodically.
+                let wraps = opts.sphere.is_some() && opts.crop[0] <= 0.0 && opts.crop[2] >= 1.0;
+                let layout = if wraps {
+                    periodic_seam_layout(&doc.images, opts.view_yaw_deg)
+                } else {
+                    None
+                };
+                let seam_doc = if opts.view_pitch_deg == doc.view_pitch_deg && layout.is_none() {
+                    std::borrow::Cow::Borrowed(&doc)
+                } else {
+                    let mut d = doc.clone();
+                    d.view_pitch_deg = opts.view_pitch_deg;
+                    if let Some((seam_yaw, _)) = layout {
+                        d.view_yaw_deg = seam_yaw;
+                    }
+                    std::borrow::Cow::Owned(d)
+                };
+                let map = seam_map_for(
                     shared,
-                    &doc,
+                    &seam_doc,
                     &project_mips,
                     mip_generation,
                     opts.canvas_aspect.unwrap_or(2.0),
                     Some(&shared.cancel),
-                )?
+                )?;
+                match (map, layout) {
+                    (Some(map), Some((_, offset))) => Some(Arc::new(SeamMap {
+                        periodic_u_offset: Some(offset),
+                        ..(*map).clone()
+                    })),
+                    (map, _) => map,
+                }
             } else {
                 None
             };
@@ -2376,6 +2495,7 @@ fn main() {
             "ping" | "echo" => reply(&out, &req.id, Ok(req.payload)),
             "engine-info" => reply(&out, &req.id, Ok(engine_info(&shared))),
             "native-export-size" => reply(&out, &req.id, native_export_size(&shared, &req.payload)),
+            "sphere-preflight" => reply(&out, &req.id, sphere_preflight(&shared, &req.payload)),
             "job-status" => reply(
                 &out,
                 &req.id,

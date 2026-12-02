@@ -5,6 +5,10 @@ use crate::photometric::PhotometricParams;
 use crate::project::{PanoramaProjection, SourceImage};
 use crate::raster::Rgb16Raster;
 use crate::render::{Interpolation, RenderInput, RenderPlan, SourceRef, DEFAULT_BLEND_WIDTH_DEG};
+use crate::spherical::{
+    canonicalize_sphere_options, coverage_from_rows, gpano_values, gpano_xmp, insert_xmp_segment,
+    periodic_wrap_pad, GpanoValues, SphereCoverage, SphereExport, SphereGeometry,
+};
 use image::{ExtendedColorType, ImageEncoder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -90,10 +94,33 @@ pub struct ExportOptions {
     /// Coarsest multi-band transition width in degrees.
     #[serde(default = "default_blend_width")]
     pub blend_width_deg: f64,
+    /// JPEG quality (1–100).
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
+    /// Write a Google Photo Sphere (equirectangular JPEG with GPano XMP) instead of a plain
+    /// panorama. Size, crop and pitch are then canonicalized by the spherical module.
+    #[serde(default)]
+    pub sphere: Option<SphereExport>,
 }
 
 fn default_blend_width() -> f64 {
     DEFAULT_BLEND_WIDTH_DEG
+}
+
+pub const DEFAULT_JPEG_QUALITY: u8 = 95;
+
+fn default_jpeg_quality() -> u8 {
+    DEFAULT_JPEG_QUALITY
+}
+
+/// What a Photo Sphere export wrote and how much of the sphere it covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SphereSummary {
+    pub geometry: SphereGeometry,
+    pub gpano: GpanoValues,
+    pub coverage: SphereCoverage,
+    /// The project's view pitch was left out of the render (explicit "Render level").
+    pub levelled_view: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +140,8 @@ pub struct ExportSummary {
     pub color_profile_name: String,
     #[serde(default)]
     pub icc_embedded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<SphereSummary>,
 }
 
 pub fn validate_export_compatibility(
@@ -172,6 +201,28 @@ where
     if images.is_empty() || loaded.is_empty() || loaded.iter().any(Vec::is_empty) {
         return Err(ExportError::NoImages);
     }
+    // A Photo Sphere renders its canonical geometry (size, snapped crop, level view).
+    let canonical;
+    let (options, sphere) = match options.sphere {
+        Some(_) => {
+            let mut o = options.clone();
+            let geometry =
+                canonicalize_sphere_options(&mut o).map_err(ExportError::ResourceLimit)?;
+            // Also true when the caller canonicalized already (the worker does, to size its
+            // checks and seam layout): the removed pitch is recorded in the request.
+            let levelled_view = o
+                .sphere
+                .is_some_and(|s| s.levelled_from_pitch_deg.is_some());
+            canonical = o;
+            (&canonical, Some((geometry, levelled_view)))
+        }
+        None => (options, None),
+    };
+    if !(1..=100).contains(&options.jpeg_quality) {
+        return Err(ExportError::ResourceLimit(
+            "JPEG quality must be between 1 and 100".into(),
+        ));
+    }
     if options.width == 0
         || options.height == 0
         || options.width > 200_000
@@ -229,15 +280,31 @@ where
         )
         .into());
     }
+    // A 360° Photo Sphere has no left or right edge: it is rendered with real context past
+    // ±180° (`wrap_pad` columns on each side) so blending and filtering are periodic, and
+    // the padding is cropped away again. Plain panoramas keep their open edges.
+    let wrap_pad = match sphere {
+        Some((geometry, _)) if geometry.wraps_horizontally() => {
+            periodic_wrap_pad(&geometry, options.blend_width_deg)
+        }
+        _ => 0,
+    };
+    let render_width = options.width + 2 * wrap_pad;
+    let mut render_crop = options.crop;
+    if let Some((geometry, _)) = sphere.filter(|_| wrap_pad > 0) {
+        let p = f64::from(wrap_pad) / f64::from(geometry.full_width);
+        render_crop[0] -= p;
+        render_crop[2] += p;
+    }
     let view = BandViewParams {
         view_yaw_deg: options.view_yaw_deg,
         view_pitch_deg: options.view_pitch_deg,
         view_v_shift: options.view_v_shift,
-        crop: options.crop,
+        crop: render_crop,
         canvas_aspect: options.canvas_aspect,
     };
     let input = RenderInput {
-        out_w: options.width,
+        out_w: render_width,
         out_h: options.height,
         projection: options.projection,
         pano_hfov_deg: options.pano_hfov_deg,
@@ -276,7 +343,7 @@ where
     // need little padding; cancellable like the strips themselves.
     plan.prepare_coarse(&input, band_budget(), cancel)
         .ok_or(ExportError::Cancelled)?;
-    let strip_rows = choose_strip_rows(options, &plan, images.len())?;
+    let strip_rows = choose_strip_rows(options.width + 2 * wrap_pad, options, &plan, images.len())?;
     if std::env::var_os("SLASHSTITCH_TRACE_MEMORY").is_some() {
         let pad = if options.multiband { plan.pad } else { 0 };
         let per_px = crate::render::band_bytes_per_px(images.len());
@@ -348,11 +415,14 @@ where
             color_profile: target_profile.id().to_string(),
             color_profile_name: target_profile.display_name(),
             icc_embedded: true,
+            sphere: None,
         });
     }
 
     // PNG / JPEG: render strips and assemble into a bounded full output buffer (size
     // checked above, before planning).
+    let mut row_coverage: Vec<u32> = Vec::new();
+    let mut sphere_summary: Option<SphereSummary> = None;
     if options.bit_depth > 8 {
         let mut full_bytes = vec![
             0u8;
@@ -394,7 +464,29 @@ where
         let mut y = 0u32;
         while y < options.height {
             let y_end = (y + strip_rows).min(options.height);
-            let strip = renderer.render_u8(y, y_end)?;
+            let strip = if sphere.is_some() {
+                let (strip, valid) = renderer.render_u8_valid(y, y_end)?;
+                let (rw, w, p) = (
+                    render_width as usize,
+                    options.width as usize,
+                    wrap_pad as usize,
+                );
+                row_coverage.extend(
+                    valid
+                        .chunks(rw)
+                        .map(|row| row[p..p + w].iter().filter(|v| **v).count() as u32),
+                );
+                if wrap_pad == 0 {
+                    strip
+                } else {
+                    strip
+                        .chunks(rw * 3)
+                        .flat_map(|row| row[p * 3..(p + w) * 3].iter().copied())
+                        .collect()
+                }
+            } else {
+                renderer.render_u8(y, y_end)?
+            };
             let dst_off = y as usize * options.width as usize * 3;
             full[dst_off..dst_off + strip.len()].copy_from_slice(&strip);
             y = y_end;
@@ -412,9 +504,41 @@ where
                 options.height,
                 ExtendedColorType::Rgb8,
             )?;
+        } else if let Some((geometry, levelled_view)) = sphere {
+            // Encode in memory, add the GPano XMP segment, then write the temporary file that
+            // is published atomically below (a cancelled or failed export leaves no output).
+            let mut encoded = Vec::new();
+            {
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut encoded,
+                    options.jpeg_quality,
+                );
+                enc.set_icc_profile(icc_bytes)
+                    .map_err(image::ImageError::Unsupported)?;
+                enc.write_image(
+                    &full,
+                    options.width,
+                    options.height,
+                    ExtendedColorType::Rgb8,
+                )?;
+            }
+            drop(full);
+            let gpano = gpano_values(&geometry, images.len());
+            let with_xmp = insert_xmp_segment(&encoded, &gpano_xmp(&gpano))
+                .map_err(ExportError::ResourceLimit)?;
+            drop(encoded);
+            temporary.as_file_mut().write_all(&with_xmp)?;
+            sphere_summary = Some(SphereSummary {
+                geometry,
+                gpano,
+                coverage: coverage_from_rows(&geometry, &row_coverage, options.width, false),
+                levelled_view,
+            });
         } else {
-            let mut enc =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(temporary.as_file_mut(), 95);
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                temporary.as_file_mut(),
+                options.jpeg_quality,
+            );
             enc.set_icc_profile(icc_bytes)
                 .map_err(image::ImageError::Unsupported)?;
             enc.write_image(
@@ -442,6 +566,7 @@ where
         color_profile: target_profile.id().to_string(),
         color_profile_name: target_profile.display_name(),
         icc_embedded: true,
+        sphere: sphere_summary,
     })
 }
 
@@ -460,6 +585,11 @@ impl StripRenderer<'_, '_> {
     }
 
     fn render_u8(&self, y0: u32, y1: u32) -> Result<Vec<u8>, ExportError> {
+        Ok(self.render_u8_valid(y0, y1)?.0)
+    }
+
+    /// 8-bit strip plus its coverage mask (pixels with image content).
+    fn render_u8_valid(&self, y0: u32, y1: u32) -> Result<(Vec<u8>, Vec<bool>), ExportError> {
         let (px, valid) = self.linear(y0, y1)?;
         let trc = self.input.trc;
         let mut out = vec![0u8; px.len() * 3];
@@ -470,7 +600,7 @@ impl StripRenderer<'_, '_> {
                     dst.copy_from_slice(&trc.encode_linear_to_u8(*p));
                 }
             });
-        Ok(out)
+        Ok((out, valid))
     }
 
     fn render_u16(&self, y0: u32, y1: u32) -> Result<Vec<u16>, ExportError> {
@@ -535,6 +665,7 @@ pub use crate::memory::{band_budget, band_hard_limit};
 const FULL_BUFFER_LIMIT: u64 = 512 * 1024 * 1024;
 
 fn choose_strip_rows(
+    render_width: u32,
     options: &ExportOptions,
     plan: &RenderPlan,
     image_count: usize,
@@ -545,7 +676,7 @@ fn choose_strip_rows(
     // label + accumulators + output per band pixel, plus per-image ROI buffers and the
     // transient pyramids of the image currently being blended (coverage ~ 1/2 of width).
     let per_px = crate::render::band_bytes_per_px(image_count);
-    let width = u64::from(options.width);
+    let width = u64::from(render_width);
     let rows_for = |rows: u32| width * u64::from(rows + 2 * pad) * per_px;
     let mut rows = (options.rows_per_strip.max(align) / align * align).max(align);
     let target = (2048 / align).max(1) * align;
@@ -557,8 +688,7 @@ fn choose_strip_rows(
     }
     if rows_for(rows) > band_hard_limit() {
         return Err(ExportError::ResourceLimit(format!(
-            "Export width {} needs more than the band memory budget; reduce width or disable multi-band",
-            options.width
+            "Export width {render_width} needs more than the band memory budget; reduce width or disable multi-band"
         )));
     }
     Ok(rows.min(options.height.max(1)))
@@ -618,6 +748,7 @@ mod tests {
     use super::*;
     use crate::project::LensProjection;
     use crate::raster::Rgb16Image;
+    use crate::spherical::SphereMode;
     use image::{ImageDecoder, ImageReader, Rgb, RgbImage};
 
     #[test]
@@ -667,6 +798,8 @@ mod tests {
             reject_transients: false,
             interpolation: Interpolation::Spline36,
             blend_width_deg: DEFAULT_BLEND_WIDTH_DEG,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            sphere: None,
         };
         let started = std::time::Instant::now();
         let r = export_panorama(&opts, &images, &[img.clone(), img.clone()], |_, _| true);
@@ -746,6 +879,8 @@ mod tests {
             reject_transients: false,
             interpolation: Interpolation::Spline36,
             blend_width_deg: DEFAULT_BLEND_WIDTH_DEG,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            sphere: None,
         };
         let summary = export_panorama(&opts, &images, &[left, right], |_, _| true).unwrap();
         assert!(summary.bigtiff);
@@ -802,6 +937,8 @@ mod tests {
             reject_transients: false,
             interpolation: Interpolation::Spline36,
             blend_width_deg: DEFAULT_BLEND_WIDTH_DEG,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            sphere: None,
         };
         let summary = export_panorama(&opts, &images, &[img], |_, _| true).unwrap();
         assert_eq!((summary.width, summary.height), (120, 80));
@@ -862,6 +999,8 @@ mod tests {
             reject_transients: false,
             interpolation: Interpolation::Spline36,
             blend_width_deg: DEFAULT_BLEND_WIDTH_DEG,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            sphere: None,
         };
         let summary =
             export_panorama(&opts, &images, std::slice::from_ref(&grad), |_, _| true).unwrap();
@@ -942,5 +1081,224 @@ mod tests {
         assert!(export_panorama(&opts, &images, &[grad], |_, _| true).is_err());
         opts.bit_depth = 16;
         assert!(export_panorama(&opts, &images16, &[grad16], |_, _| true).is_err());
+    }
+
+    fn sphere_ring() -> (Vec<SourceImage>, Vec<RgbImage>) {
+        // Six frames around the horizon, each with its own exposure and a texture.
+        let levels = [70u8, 120, 85, 140, 100, 60];
+        let images = (0..6)
+            .map(|i| SourceImage {
+                id: i,
+                path: format!("ring{i}.png"),
+                width: 200,
+                height: 150,
+                yaw_deg: i as f64 * 60.0 - 150.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                hfov_deg: 75.0,
+                lens_projection: LensProjection::Rectilinear,
+                distortion: [0.0; 3],
+                distortion_poly5: None,
+                distortion_scale: 1.0,
+            })
+            .collect();
+        let rasters = levels
+            .iter()
+            .map(|&l| {
+                RgbImage::from_fn(200, 150, |x, y| {
+                    let t = ((x * 7 + y * 13) % 11) as u8;
+                    Rgb([l + t, l.saturating_sub(10) + t, l + 5 + t])
+                })
+            })
+            .collect();
+        (images, rasters)
+    }
+
+    fn sphere_options(
+        path: &std::path::Path,
+        mode: SphereMode,
+        width: u32,
+        crop: [f64; 4],
+    ) -> ExportOptions {
+        ExportOptions {
+            output_path: path.to_string_lossy().to_string(),
+            width,
+            height: 1, // ignored: the height follows from the canonical geometry
+            projection: PanoramaProjection::Equirectangular,
+            pano_hfov_deg: 360.0,
+            view_yaw_deg: 25.0,
+            view_pitch_deg: 0.0,
+            view_v_shift: 0.0,
+            crop,
+            multiband: true,
+            force_bigtiff: false,
+            rows_per_strip: 64,
+            canvas_aspect: Some(2.0),
+            overwrite: true,
+            bit_depth: 8,
+            color_profile: "srgb".into(),
+            custom_icc_name: None,
+            custom_icc_base64: None,
+            photometric: None,
+            reject_transients: false,
+            interpolation: Interpolation::Bilinear,
+            blend_width_deg: DEFAULT_BLEND_WIDTH_DEG,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            sphere: Some(SphereExport::new(mode, false)),
+        }
+    }
+
+    fn gpano_attr(xmp: &str, name: &str) -> Option<String> {
+        let key = format!("GPano:{name}=\"");
+        let start = xmp.find(&key)? + key.len();
+        Some(xmp[start..start + xmp[start..].find('"')?].to_string())
+    }
+
+    #[test]
+    fn photo_sphere_jpeg_carries_gpano_icc_and_a_seamless_wrap() {
+        let (images, rasters) = sphere_ring();
+        let tmp =
+            std::env::temp_dir().join(format!("slashstitch_sphere_{}.jpg", std::process::id()));
+        let opts = sphere_options(&tmp, SphereMode::Full, 799, [0.0, 0.0, 1.0, 1.0]);
+        let summary = export_panorama(&opts, &images, &rasters, |_, _| true).unwrap();
+        // Canonical geometry: even width, exactly 2:1.
+        assert_eq!((summary.width, summary.height), (800, 400));
+        let sphere = summary.sphere.as_ref().unwrap();
+        assert!(sphere.geometry.is_full_sphere() && !sphere.levelled_view);
+        let bytes = std::fs::read(&tmp).unwrap();
+        let segments = crate::spherical::jpeg_header_segments(&bytes);
+        let xmp = segments
+            .iter()
+            .find(|(m, d)| *m == 0xE1 && d.starts_with(b"http://ns.adobe.com/xap/1.0/\0"))
+            .map(|(_, d)| String::from_utf8_lossy(&d[29..]).to_string())
+            .expect("XMP segment");
+        assert!(segments
+            .iter()
+            .any(|(m, d)| *m == 0xE2 && d.starts_with(b"ICC_PROFILE\0")));
+        for (name, value) in [
+            ("ProjectionType", "equirectangular"),
+            ("UsePanoramaViewer", "True"),
+            ("FullPanoWidthPixels", "800"),
+            ("FullPanoHeightPixels", "400"),
+            ("CroppedAreaImageWidthPixels", "800"),
+            ("CroppedAreaImageHeightPixels", "400"),
+            ("CroppedAreaLeftPixels", "0"),
+            ("CroppedAreaTopPixels", "0"),
+            ("InitialViewPitchDegrees", "0"),
+            ("SourcePhotosCount", "6"),
+        ] {
+            assert_eq!(gpano_attr(&xmp, name).as_deref(), Some(value), "{name}");
+        }
+        assert!(gpano_attr(&xmp, "PoseHeadingDegrees").is_none());
+        // Coverage: a ±~29° ring, so the frame is incomplete and the poles are open.
+        let c = sphere.coverage;
+        assert!(!c.complete && !c.estimated);
+        assert!(c.empty_top_deg > 45.0 && c.empty_bottom_deg > 45.0, "{c:?}");
+        assert!((0.3..0.6).contains(&c.sphere_solid_angle_fraction), "{c:?}");
+        assert!(c.pixel_fraction < c.sphere_solid_angle_fraction);
+        // The estimate before export agrees with the measured coverage.
+        let est = crate::spherical::estimate_coverage(&images, &sphere.geometry, 25.0, 0.0, 400);
+        assert!((est.sphere_solid_angle_fraction - c.sphere_solid_angle_fraction).abs() < 0.02);
+        // The ±180° wrap is as continuous as any other column pair.
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        let (w, h) = img.dimensions();
+        let step = |x0: u32, x1: u32| {
+            let mut sum = 0.0f64;
+            let mut n = 0.0f64;
+            for y in 0..h {
+                let (a, b) = (img.get_pixel(x0, y).0, img.get_pixel(x1, y).0);
+                if a.iter().chain(b.iter()).any(|v| *v > 20) {
+                    sum += (0..3).map(|k| f64::from(a[k].abs_diff(b[k]))).sum::<f64>() / 3.0;
+                    n += 1.0;
+                }
+            }
+            sum / n.max(1.0)
+        };
+        let wrap = step(w - 1, 0);
+        let interior = (1..16)
+            .map(|k| step(k * w / 16 - 1, k * w / 16))
+            .fold(0.0f64, f64::max);
+        assert!(
+            wrap <= interior * 1.5 + 1.0,
+            "wrap step {wrap} vs interior {interior}"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn partial_photo_sphere_levels_only_on_request() {
+        let (images, rasters) = sphere_ring();
+        let tmp =
+            std::env::temp_dir().join(format!("slashstitch_partial_{}.jpg", std::process::id()));
+        let mut opts = sphere_options(&tmp, SphereMode::Partial, 400, [0.25, 0.3, 0.75, 0.6]);
+        opts.view_pitch_deg = 8.0;
+        let err = export_panorama(&opts, &images, &rasters, |_, _| true).unwrap_err();
+        assert!(err.to_string().contains("Render level"), "{err}");
+        assert!(!tmp.exists());
+        opts.sphere = Some(SphereExport::new(SphereMode::Partial, true));
+        let summary = export_panorama(&opts, &images, &rasters, |_, _| true).unwrap();
+        let sphere = summary.sphere.unwrap();
+        assert!(sphere.levelled_view);
+        // 180° × 54° of an 800 px sphere: square pixels, content centred in the metadata.
+        assert_eq!((summary.width, summary.height), (400, 120));
+        assert_eq!(sphere.gpano.full_pano_width_pixels, 800);
+        assert_eq!(sphere.gpano.cropped_area_left_pixels, 200);
+        assert_eq!(sphere.gpano.cropped_area_top_pixels, 120);
+        assert_eq!(sphere.gpano.initial_view_pitch_degrees, 9);
+        let decoded = image::open(&tmp).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 120));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn photo_sphere_rejects_what_it_cannot_write() {
+        let (images, rasters) = sphere_ring();
+        let dir = std::env::temp_dir();
+        let tif = dir.join(format!("slashstitch_sphere_{}.tif", std::process::id()));
+        let jpg = dir.join(format!(
+            "slashstitch_sphere_reject_{}.jpg",
+            std::process::id()
+        ));
+        let cases = [
+            sphere_options(&tif, SphereMode::Full, 400, [0.0, 0.0, 1.0, 1.0]),
+            ExportOptions {
+                projection: PanoramaProjection::Cylindrical,
+                ..sphere_options(&jpg, SphereMode::Full, 400, [0.0, 0.0, 1.0, 1.0])
+            },
+            sphere_options(&jpg, SphereMode::Full, 400, [0.0, 0.1, 1.0, 1.0]),
+            ExportOptions {
+                jpeg_quality: 0,
+                ..sphere_options(&jpg, SphereMode::Full, 400, [0.0, 0.0, 1.0, 1.0])
+            },
+        ];
+        for opts in cases {
+            assert!(export_panorama(&opts, &images, &rasters, |_, _| true).is_err());
+            assert!(!tif.exists() && !jpg.exists());
+        }
+    }
+
+    #[test]
+    fn plain_jpeg_has_no_xmp_and_honours_quality() {
+        let (images, rasters) = sphere_ring();
+        let dir = std::env::temp_dir();
+        let mut sizes = Vec::new();
+        for q in [95u8, 40] {
+            let path = dir.join(format!("slashstitch_plain_q{q}_{}.jpg", std::process::id()));
+            let opts = ExportOptions {
+                jpeg_quality: q,
+                height: 200,
+                sphere: None,
+                ..sphere_options(&path, SphereMode::Full, 400, [0.0, 0.0, 1.0, 1.0])
+            };
+            let summary = export_panorama(&opts, &images, &rasters, |_, _| true).unwrap();
+            assert!(summary.sphere.is_none());
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!crate::spherical::jpeg_header_segments(&bytes)
+                .iter()
+                .any(|(m, _)| *m == 0xE1));
+            sizes.push(bytes.len());
+            let _ = std::fs::remove_file(&path);
+        }
+        assert!(sizes[1] < sizes[0]);
     }
 }

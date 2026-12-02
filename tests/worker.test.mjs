@@ -371,3 +371,40 @@ test('real worker: full-resolution export size follows the crop and is read-only
  assert.deepEqual(await worker.success('native-export-size',{crop:'bad'}),full);
  assert.equal(worker.state,'idle');
 });
+
+test('real worker: Photo Sphere preflight and export write canonical GPano JPEGs and refuse silent fixes',async t=>{
+ const{worker,directory,a}=await fixture(t);
+ await worker.success('load-images',{paths:[a],replace:true});
+ await worker.success('set-view',{projection:'equirectangular',view_yaw_deg:0,view_pitch_deg:0,width:512,height:256});
+ const full={mode:'full',level_view:false};
+ // Read-only check: canonical 2:1 geometry from the width alone; a non-JPEG path is reported.
+ let check=await worker.success('sphere-preflight',{sphere:full,width:1001,crop:[0,0,1,1],output_path:join(directory,'x.tif')});
+ assert.match(check.error,/\.jpg/);assert.deepEqual([check.geometry.width,check.geometry.height],[1002,501]);
+ assert.equal(check.gpano.full_pano_width_pixels,1002);assert.equal(check.coverage.estimated,true);assert.equal(check.coverage.complete,false);
+ check=await worker.success('sphere-preflight',{sphere:full,width:1000,crop:[0,0.1,1,1],output_path:join(directory,'x.jpg')});
+ assert.match(check.error,/Partial Photo Sphere/);
+ // A pitched view is refused unless the export is explicitly rendered level.
+ await worker.success('set-view',{projection:'equirectangular',view_yaw_deg:0,view_pitch_deg:7,width:512,height:256});
+ check=await worker.success('sphere-preflight',{sphere:full,width:512,crop:[0,0,1,1],output_path:join(directory,'x.jpg')});
+ assert.match(check.error,/Render level/);
+ check=await worker.success('sphere-preflight',{sphere:{mode:'full',level_view:true},width:512,crop:[0,0,1,1],output_path:join(directory,'x.jpg')});
+ assert.equal(check.error,null);assert.equal(check.levelled_view,true);
+ const output=join(directory,'sphere.jpg');worker.events=[];
+ const refused=await worker.call('export-panorama',{output_path:output,width:512,height:999,crop:[0,0,1,1],sphere:full});await worker.idle();
+ assert.equal(refused.ok,false);assert.match(refused.error,/Render level/);assert.ok(!existsSync(output));
+ worker.events=[];
+ await worker.call('export-panorama',{output_path:output,width:512,height:999,crop:[0,0,1,1],sphere:{mode:'full',level_view:true},jpeg_quality:90});await worker.idle();
+ const done=worker.events.find(e=>e.event==='export-complete')?.data;assert.ok(done,JSON.stringify(worker.events.filter(e=>e.event==='worker-error')));
+ assert.deepEqual([done.width,done.height],[512,256]);assert.equal(done.sphere.levelled_view,true);assert.equal(done.sphere.coverage.estimated,false);
+ const bytes=readFileSync(output);const text=bytes.toString('latin1');
+ assert.equal(bytes[0],0xff);assert.equal(bytes[1],0xd8);
+ for(const attr of['GPano:ProjectionType="equirectangular"','GPano:FullPanoWidthPixels="512"','GPano:FullPanoHeightPixels="256"','GPano:CroppedAreaTopPixels="0"'])assert.ok(text.includes(attr),attr);
+ assert.ok(text.includes('ICC_PROFILE\0'));assert.ok(!text.includes('PoseHeadingDegrees'));
+ // The project keeps its pitch: rendering level was for that export only.
+ assert.equal((await worker.success('snapshot-project')).view_pitch_deg,7);
+ // Wrong projection and invalid quality are refused before rendering.
+ await worker.success('set-view',{projection:'cylindrical',view_pitch_deg:0,width:512,height:256});
+ assert.equal((await worker.call('export-panorama',{output_path:join(directory,'cyl.jpg'),width:512,height:256,sphere:full})).ok,false);await worker.idle();
+ assert.equal((await worker.call('export-panorama',{output_path:join(directory,'q.jpg'),width:512,height:256,jpeg_quality:0})).ok,false);await worker.idle();
+ assert.ok(!existsSync(join(directory,'cyl.jpg'))&&!existsSync(join(directory,'q.jpg')));
+});

@@ -92,6 +92,22 @@ try {
  await until(()=>evaluate('Boolean(document.querySelector(".crop-handle.h-nw"))'),'crop handles rendered');
  await evaluate('(() => {const h=document.querySelector(".crop-handle.h-nw");h.focus();h.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));return true;})()');
  await until(()=>evaluate('document.querySelector(".crop-box").style.left === "1%"'),'crop keyboard updates selection');
+ // Photo Sphere export type: engine preflight blocks a cropped full sphere and a non-JPEG path.
+ await evaluate('document.querySelector(\'button.tab[title="Export"]\').click()');
+ const pick=kind=>evaluate(`(() => {const s=document.getElementById("export-type");Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value").set.call(s,${JSON.stringify(kind)});s.dispatchEvent(new Event("change",{bubbles:true}));return true;})()`);
+ await until(()=>evaluate('Boolean(document.getElementById("export-type"))'),'export type selector');
+ await pick('sphere_full');
+ await until(()=>evaluate('Array.from(document.querySelectorAll(".sphere-export .inline-error")).some(e=>e.textContent.includes("Partial Photo Sphere"))'),'cropped full sphere refused by preflight');
+ assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="Export Photo Sphere").disabled'),true);
+ await pick('sphere_partial');
+ await until(()=>evaluate('Array.from(document.querySelectorAll(".sphere-export .inline-error")).some(e=>e.textContent.includes(".jpg"))'),'partial sphere needs a JPEG path');
+ await until(()=>evaluate('document.querySelector(".sphere-export dl.kv")?.textContent.includes("Full sphere")'),'partial sphere geometry shown');
+ if(process.env.SLASHSTITCH_SMOKE_SPHERE_SCREENSHOT) {
+   const image=await send('Page.captureScreenshot',{format:'png'});
+   writeFileSync(process.env.SLASHSTITCH_SMOKE_SPHERE_SCREENSHOT,Buffer.from(image.data,'base64'));
+ }
+ await pick('standard');
+ await until(()=>evaluate('!document.querySelector(".sphere-export") && Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="Export Panorama")'),'standard export restored');
  await evaluate(`window.Host.call("export-panorama",{output_path:${JSON.stringify(join(temporary,'cancelled.tif'))},width:1024,height:8192,multiband:false})`);
  await until(()=>evaluate('JSON.parse((await window.Host.call("shell-info")).text).jobState === "running"'),'export running');
  const refused=await evaluate('window.Host.call("clear-images")');assert.equal(refused.ok,false);
@@ -115,7 +131,7 @@ try {
  await evaluate('window.Host.call("close-window")');
  const result=await until(()=>application.exitCode !== null ? {code:application.exitCode} : null,'Application graceful exit',10000);
  assert.equal(result.code,0);
- console.log('PASS: real file drop, import undo/redo, persistent export errors, rejected starts, busy mutation guard, crop keyboard, cancellation and clean exit.');
+ console.log('PASS: real file drop, import undo/redo, persistent export errors, rejected starts, busy mutation guard, crop keyboard, Photo Sphere preflight, cancellation and clean exit.');
 } catch(error) {
  console.error(readFileSync(join(temporary,'process.log'),'utf8'));
  throw error;

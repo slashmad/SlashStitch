@@ -138,6 +138,7 @@ button.mini { padding: 2px 6px; font-size: 12px; }
 fieldset.inspector-body { border:0; padding:0; margin:0; min-width:0; }
 .error-banner { position:absolute; left:20px; right:20px; bottom:16px; z-index:100; display:flex; align-items:center; gap:12px; padding:10px; max-height:140px; overflow:auto; background:var(--bad-bg); color:var(--bad); border:1px solid var(--bad-line); border-radius:6px; }
 .error-banner span { flex:1; white-space:pre-wrap; overflow-wrap:anywhere; }
+.inline-error { margin:6px 0; padding:8px 10px; background:var(--bad-bg); color:var(--bad); border:1px solid var(--bad-line); border-radius:6px; white-space:pre-wrap; overflow-wrap:anywhere; }
 :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .proj { max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .inspector-body:disabled { opacity:.75; }
