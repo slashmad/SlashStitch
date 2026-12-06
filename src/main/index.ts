@@ -9,7 +9,8 @@ import { WorkerBridge, type WorkerReply } from "./worker";
 import { ShutdownGate } from "./lifecycle";
 import { protectSources, writeJsonAtomic } from "./storage";
 import { downloadLensfunSnapshot } from "./lensfun-update";
-import { linkFor } from "./app-links";
+import { APP_LINKS, linkFor } from "./app-links";
+import { checkForAppUpdate } from "./app-update";
 
 app.setName("SlashStitch");
 const userData = app.getPath("userData");
@@ -83,6 +84,7 @@ const worker = new WorkerBridge(spec.command, spec.args, spec.env,
     retryExitCodes: [0xc0000005,0xc000001d,0xc0000409],
   } : undefined);
 let win: BrowserWindow | null = null;
+let releaseCheck: Promise<string | null> | undefined;
 let jobState = "idle";
 let pendingMutation = false;
 let databaseAbort: AbortController | null = null;
@@ -284,8 +286,14 @@ app.whenReady().then(() => {
     try {
       switch (action) {
         case "shell-info": return ok({ platform: process.platform, version: app.getVersion(), jobState, dirty, projectFile, engineAvailable, recoveryAvailable: Boolean(savedRecovery), showSponsor: settings.showSponsor });
+        case "check-for-app-update":
+          releaseCheck ??= checkForAppUpdate(app.getVersion(), net.fetch.bind(net));
+          return ok(await releaseCheck);
         case "open-link": {
-          const url = linkFor(p.key, { version: app.getVersion(), platform: process.platform, arch: arch(), osRelease: release(), electron: process.versions.electron, engine: p.engine });
+          const tag = p.key === "app-update" ? await releaseCheck : null;
+          const url = tag
+            ? `${APP_LINKS.releases}/tag/${encodeURIComponent(tag)}`
+            : linkFor(p.key, { version: app.getVersion(), platform: process.platform, arch: arch(), osRelease: release(), electron: process.versions.electron, engine: p.engine });
           if (!url) return fail("Unknown link.");
           await shell.openExternal(url); return ok(null);
         }

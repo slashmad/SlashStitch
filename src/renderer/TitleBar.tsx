@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import licenseText from "../../LICENSE?raw";
 
 /** Keys the main process maps to fixed URLs (see src/main/app-links.ts). */
-type LinkKey = "sponsor" | "bug" | "guide" | "source" | "releases";
+type LinkKey = "sponsor" | "bug" | "guide" | "source" | "releases" | "app-update";
 
 function openLink(key: LinkKey, engine?: string) {
   void window.Host.call("open-link", { key, engine });
@@ -51,8 +51,17 @@ export function TitleBar({
   onShowSponsor: (show: boolean) => void;
 }) {
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [availableRelease, setAvailableRelease] = useState<string | null>(null);
   const about = useRef<HTMLDivElement>(null);
   const aboutButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void window.Host.call("check-for-app-update").then((reply) => {
+      if (active && reply.ok) setAvailableRelease(JSON.parse(reply.text));
+    }).catch(() => { /* The host may be shutting down. */ });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (!aboutOpen) return;
@@ -98,6 +107,11 @@ export function TitleBar({
         <Bug />
         Report a bug
       </button>
+      {availableRelease && (
+        <button className="tb-pill tb-update" onClick={() => openLink("app-update")} title="Open the release on GitHub in your browser">
+          v{availableRelease.replace(/^v/, "")} Available
+        </button>
+      )}
       <div className="titlebar-about" ref={about}>
         <button
           ref={aboutButton}

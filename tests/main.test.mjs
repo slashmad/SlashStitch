@@ -45,6 +45,30 @@ test('title bar links open only fixed destinations and the Sponsor preference pe
  assert.deepEqual(await parsed('set-ui-preferences',{showSponsor:'yes'}),{showSponsor:false});
  await parsed('set-ui-preferences',{showSponsor:true});
 });
+test('update badge checks once and opens the detected release on GitHub', async () => {
+ const mockNet = globalThis.__electronMock.net;
+ const originalFetch = mockNet.fetch;
+ const originalGetVersion = app.getVersion;
+ app.getVersion = () => '0.1.9';
+ let requests = 0;
+ mockNet.fetch = async (url, options) => {
+  requests++;
+  assert.equal(url, 'https://api.github.com/repos/slashmad/SlashStitch/releases/latest');
+  assert.equal(options.credentials, 'omit');
+  return Response.json({tag_name: 'v0.1.10', html_url: 'https://example.invalid/'});
+ };
+ try {
+  assert.equal((await call('open-link', {key: 'app-update'})).ok, false);
+  const releases = await Promise.all([parsed('check-for-app-update'), parsed('check-for-app-update')]);
+  assert.deepEqual(releases, ['v0.1.10', 'v0.1.10']);
+  assert.equal(requests, 1);
+  assert.equal((await call('open-link', {key: 'app-update', tag: 'v99.0.0'})).ok, true);
+  assert.equal(openedLinks.at(-1), 'https://github.com/slashmad/SlashStitch/releases/tag/v0.1.10');
+ } finally {
+  mockNet.fetch = originalFetch;
+  app.getVersion = originalGetVersion;
+ }
+});
 test('real host: validates sender, failed starts, saved projects, recovery and worker restart',async()=>{
  assert.equal((await call('echo',{},{})).ok,false);assert.equal((await call('ui-snapshot',{id:'unrequested'})).ok,false);
  assert.equal((await call('export-panorama',{})).ok,false);assert.equal((await parsed('shell-info')).jobState,'idle');
